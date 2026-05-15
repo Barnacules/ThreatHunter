@@ -56,7 +56,7 @@ CONFIG_PATH = SCRIPT_DIR / "config.toml"
 
 # ----- optional dependencies --------------------------------------------------
 try:
-    from colorama import Fore, init as _colorama_init
+    from colorama import Fore, Style, init as _colorama_init
     _colorama_init(autoreset=True)
     HAS_COLORAMA = True
 except ImportError:
@@ -68,6 +68,11 @@ except ImportError:
         MAGENTA = "\033[95m"
         WHITE = "\033[97m"
         RESET = "\033[0m"
+    class Style:                                                  # type: ignore
+        BRIGHT = ""
+        DIM = ""
+        NORMAL = ""
+        RESET_ALL = "\033[0m"
     HAS_COLORAMA = False
 
 try:
