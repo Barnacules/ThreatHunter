@@ -105,19 +105,29 @@ is missing.
 **This is intentionally blank in the published repo. You must add your own
 key for file reputation lookups to work.**
 
+The repo ships a template called `config.example.toml`. Your real config
+lives in `config.toml`, which is `.gitignore`d so your API key can never be
+committed by accident.
+
 1. Sign up for a free account at <https://www.virustotal.com/> and grab your
    API key from your account profile.
-2. Open `config.toml` in the repo root.
-3. Find the `[virustotal]` section and paste your key:
+2. Copy the template:
+
+   ```powershell
+   copy config.example.toml config.toml
+   ```
+
+3. Open `config.toml` and paste your key under `[virustotal]`:
 
    ```toml
    [virustotal]
    api_key = "PASTE_YOUR_KEY_HERE"
-   enabled = true
    ```
 
 4. Save. ThreatHunter will print a startup warning if the key is empty so you
-   know VT lookups are disabled.
+   know VT lookups are disabled. (If `config.toml` doesn't exist, the tool
+   automatically falls back to `config.example.toml` so it still runs — just
+   without VT.)
 
 > The free VT public API is rate-limited to 4 requests/min and 500/day. The
 > tool's built-in throttle (`max_per_min` in config) defaults to 4 to stay
@@ -201,6 +211,67 @@ Output sinks live under `[output]`:
 - `jsonl_path = "threathunter.jsonl"`
 - `syslog_host`, `syslog_port`, `syslog_proto`
 - `webhook_url`
+
+---
+
+## Beacon detection: noise reduction & scoring
+
+Periodic-connection ("beaconing") detectors are notorious for false positives
+— browsers, OneDrive, push services, telemetry, and Windows itself all beacon.
+ThreatHunter's beacon detector uses a layered approach to keep the signal
+high:
+
+### 1. Process allowlist (`[beaconing] process_allowlist`)
+
+A list of process names that are *expected* to beacon (svchost, browsers,
+OneDrive, Teams, MsMpEng, etc.). Detected beacons from these processes are
+demoted to **LOW** severity — invisible in quiet console mode, but still
+written to the log file and JSONL so you can audit what was suppressed.
+
+### 2. CIDR allowlist (`[beaconing] cidr_allowlist`)
+
+Bundles well-known cloud / vendor IP ranges (Microsoft, Cloudflare, Akamai,
+Apple, AWS, Google). Beacons whose remote IP falls in these ranges are
+demoted the same way.
+
+### 3. Tightened triggers (`[network]`)
+
+- `beaconing_min_samples = 20` — require ≥ 20 connections before evaluating
+- `beaconing_min_duration_s = 300` — require ≥ 5 min of continuous beaconing
+- `beaconing_interval_threshold = 0.05` — coefficient-of-variation threshold
+
+This kills the burst-then-quiet patterns of legitimate apps.
+
+### 4. Suspicion scoring (`[beaconing.score]`)
+
+When a connection survives the allowlists and triggers, it is *scored* on
+six independent signals (weights configurable):
+
+| Signal               | Default weight | Source                                    |
+|----------------------|---------------:|-------------------------------------------|
+| `unsigned_binary`    | 30             | Authenticode signature fails              |
+| `suspicious_path`    | 25             | exe under `%AppData%`/`%Temp%`/`%ProgramData%` |
+| `unknown_asn`        | 20             | no PTR record AND not in `cidr_allowlist` |
+| `nonstandard_port`   | 15             | raddr port not in `benign_ports`          |
+| `very_low_jitter`    | 15             | CV < 0.02 (extremely rigid timing)        |
+| `long_sustained`     | 10             | sustained > 1 hour with consistent timing |
+
+The total score (0–100) maps to severity via `[beaconing.severity]`:
+
+| Score range | Severity  | Visible in quiet mode? |
+|-------------|-----------|------------------------|
+| `0 – 29`    | LOW       | no (logged only)       |
+| `30 – 59`   | MEDIUM    | yes                    |
+| `60 – 79`   | HIGH      | yes                    |
+| `80 – 100`  | CRITICAL  | yes                    |
+
+ASN lookups are **optional** — they require `pip install ipwhois`. Without
+ipwhois, the `unknown_asn` signal still triggers based on reverse-DNS alone
+(which is always available via the stdlib). All lookups are cached and only
+executed when an alert is *otherwise about to fire*, so this stays cheap.
+
+Each beacon finding now includes the breakdown of which signals contributed
+to its score, so you can tell at a glance *why* it triggered.
 
 ---
 

@@ -424,19 +424,28 @@ def _deep_merge(dst: dict, src: dict) -> dict:
 
 def load_config() -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))     # deep copy
-    if not CONFIG_PATH.exists():
-        log("INFO", f"No config.toml found, defaults will be used (file kept blank — edit at {CONFIG_PATH})")
-        return cfg
+    # Fall back to config.example.toml on a fresh clone (config.toml is
+    # gitignored because it may contain a real VirusTotal API key).
+    path = CONFIG_PATH
+    if not path.exists():
+        example = SCRIPT_DIR / "config.example.toml"
+        if example.exists():
+            log("INFO", f"No config.toml found — using bundled config.example.toml. "
+                        f"Copy it to config.toml and edit to customise (especially the VT API key).")
+            path = example
+        else:
+            log("INFO", f"No config.toml found, defaults will be used (edit at {CONFIG_PATH})")
+            return cfg
     if not HAS_TOMLLIB:
         log("WARN", "tomllib/tomli not available, using built-in defaults")
         return cfg
     try:
-        with open(CONFIG_PATH, "rb") as f:
+        with open(path, "rb") as f:
             user = tomllib.load(f)
         _deep_merge(cfg, user)
-        log("INFO", f"Loaded config from {CONFIG_PATH}")
+        log("INFO", f"Loaded config from {path}")
     except Exception as e:
-        log("WARN", f"Failed to parse {CONFIG_PATH}: {e!r}, using defaults")
+        log("WARN", f"Failed to parse {path}: {e!r}, using defaults")
     return cfg
 
 # ============================================================================
@@ -1609,7 +1618,126 @@ class RealTimeProcessMonitor(threading.Thread):
             pass
 
 
+# ----------------------------------------------------------------------------
+#  Beaconing helpers: signature cache, ASN/PTR enrichment, scoring engine
+# ----------------------------------------------------------------------------
+
+# Optional ipwhois — used for ASN lookups when an alert is otherwise about to
+# fire. Degrades gracefully if not installed.
+try:
+    from ipwhois import IPWhois  # type: ignore
+    HAS_IPWHOIS = True
+except Exception:
+    HAS_IPWHOIS = False
+
+
+class _BinarySignatureCache:
+    """Caches Authenticode-signature verdicts per binary path (case-insensitive).
+    Reuses the same PowerShell Get-AuthenticodeSignature call as DriverDetector,
+    one path at a time (and rate-limited) so we never block the monitor loop
+    for long."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cache: dict[str, bool] = {}    # path.lower() -> is_valid
+        self._inflight: set[str] = set()
+
+    def is_valid(self, path: str) -> "bool | None":
+        """Returns True if signature valid, False if not, None if unknown
+        (lookup not yet complete or path empty)."""
+        if not path:
+            return None
+        key = path.lower()
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+            if key in self._inflight:
+                return None
+            self._inflight.add(key)
+        try:
+            quoted = path.replace("'", "''")
+            script = (
+                f"$ErrorActionPreference='SilentlyContinue';"
+                f"(Get-AuthenticodeSignature -LiteralPath '{quoted}').Status.ToString()"
+            )
+            rc, out, _ = run_powershell(script, timeout=20)
+            valid = (rc == 0 and out.strip() == "Valid")
+        except Exception:
+            valid = False
+        with self._lock:
+            self._cache[key] = valid
+            self._inflight.discard(key)
+        return valid
+
+
+class _AsnPtrCache:
+    """Caches reverse-DNS lookups (always available via socket) and ASN
+    lookups (optional, requires ipwhois). Cache is bounded; lookups happen
+    only when an alert is otherwise about to fire."""
+
+    def __init__(self, max_entries: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._ptr: dict[str, str] = {}    # ip -> hostname or "" if no record
+        self._asn: dict[str, str] = {}    # ip -> "ASNNNNN OrgName" or ""
+        self._max = max_entries
+
+    def ptr(self, ip: str) -> str:
+        with self._lock:
+            if ip in self._ptr:
+                return self._ptr[ip]
+        try:
+            host = socket.gethostbyaddr(ip)[0]
+        except Exception:
+            host = ""
+        with self._lock:
+            if len(self._ptr) >= self._max:
+                self._ptr.pop(next(iter(self._ptr)))
+            self._ptr[ip] = host
+        return host
+
+    def asn(self, ip: str) -> str:
+        if not HAS_IPWHOIS:
+            return ""
+        with self._lock:
+            if ip in self._asn:
+                return self._asn[ip]
+        try:
+            r = IPWhois(ip).lookup_rdap(depth=1)
+            asn = (r.get("asn") or "")
+            org = (r.get("asn_description") or "")
+            value = (f"AS{asn} {org}".strip() if asn else "")
+        except Exception:
+            value = ""
+        with self._lock:
+            if len(self._asn) >= self._max:
+                self._asn.pop(next(iter(self._asn)))
+            self._asn[ip] = value
+        return value
+
+
 class NetworkBeaconingMonitor(threading.Thread):
+    """Beacon detector with allowlists, scoring, and enrichment.
+
+    Phase 2 design:
+      * `process_allowlist` and `cidr_allowlist` (in [beaconing]) suppress
+        alerts for known-good processes / cloud nets; suppressed events are
+        still emitted at LOW severity (visible only in --verbose / log file).
+      * Tightened triggers: ≥ min_samples connections, ≥ min_duration seconds
+        of continuous beaconing, AND coefficient of variation < threshold.
+      * When a candidate qualifies, run a scoring pass:
+            score += unsigned_binary       (process exe fails Authenticode)
+            score += suspicious_path       (exe under appdata/temp/programdata)
+            score += unknown_asn           (no PTR record AND not in allowlist)
+            score += nonstandard_port      (raddr port not in benign_ports)
+            score += very_low_jitter       (cv < 0.02)
+            score += long_sustained        (> 3600s of consistent beaconing)
+        Severity tiers:
+            score >= critical_threshold -> CRITICAL
+            score >= high_threshold     -> HIGH
+            score >= medium_threshold   -> MEDIUM
+            score <  medium_threshold   -> LOW (suppressed from console-quiet)
+    """
+
     def __init__(self, cfg, q, shutdown, host):
         super().__init__(name="NetworkBeaconingMonitor", daemon=True)
         self.cfg = cfg
@@ -1617,19 +1745,54 @@ class NetworkBeaconingMonitor(threading.Thread):
         self.shutdown = shutdown
         self.host = host
         self.poll = 10
-        self.window = cfg["network"]["beaconing_window_minutes"] * 60
-        self.min_samples = cfg["network"]["beaconing_min_samples"]
-        self.cv_threshold = cfg["network"]["beaconing_interval_threshold"]
-        self.max_tuples = cfg["network"]["beaconing_max_tuples"]
-        self.allow_nets = []
-        for cidr in cfg["network"]["beaconing_ip_allowlist"]:
+
+        net = cfg["network"]
+        self.window = net["beaconing_window_minutes"] * 60
+        self.min_samples = net["beaconing_min_samples"]
+        self.cv_threshold = net["beaconing_interval_threshold"]
+        self.min_duration = net.get("beaconing_min_duration_s", 300)
+        self.max_tuples = net["beaconing_max_tuples"]
+
+        # Internal/RFC1918 nets — we don't even sample these
+        self.internal_nets: list[ipaddress._BaseNetwork] = []
+        for cidr in net["beaconing_ip_allowlist"]:
             try:
-                self.allow_nets.append(ipaddress.ip_network(cidr, strict=False))
+                self.internal_nets.append(ipaddress.ip_network(cidr, strict=False))
             except Exception:
                 pass
+
+        # Phase 2 config (with safe fallbacks if [beaconing] is missing)
+        bc = cfg.get("beaconing", {}) or {}
+        self.process_allowlist = {p.lower() for p in (bc.get("process_allowlist") or [])}
+        self.cidr_allowlist: list[ipaddress._BaseNetwork] = []
+        for cidr in (bc.get("cidr_allowlist") or []):
+            try:
+                self.cidr_allowlist.append(ipaddress.ip_network(cidr, strict=False))
+            except Exception:
+                pass
+        self.benign_ports = set(int(p) for p in (bc.get("benign_ports") or [80, 443, 53]))
+        self.suspicious_paths = [s.lower() for s in (bc.get("suspicious_path_substrings") or [])]
+
+        score_cfg = bc.get("score", {}) or {}
+        self.w_unsigned   = int(score_cfg.get("unsigned_binary", 30))
+        self.w_susp_path  = int(score_cfg.get("suspicious_path", 25))
+        self.w_unknownasn = int(score_cfg.get("unknown_asn", 20))
+        self.w_nonstdport = int(score_cfg.get("nonstandard_port", 15))
+        self.w_lowjitter  = int(score_cfg.get("very_low_jitter", 15))
+        self.w_sustained  = int(score_cfg.get("long_sustained", 10))
+
+        sev_cfg = bc.get("severity", {}) or {}
+        self.thr_medium   = int(sev_cfg.get("medium_threshold", 30))
+        self.thr_high     = int(sev_cfg.get("high_threshold", 60))
+        self.thr_critical = int(sev_cfg.get("critical_threshold", 80))
+
         self.history: dict[tuple, collections.deque] = {}
         self.flagged_at: dict[tuple, float] = {}
+        self.first_seen: dict[tuple, float] = {}
+        self.sig_cache = _BinarySignatureCache()
+        self.dns_cache = _AsnPtrCache()
 
+    # --- main loop ----------------------------------------------------------
     def run(self) -> None:
         if not HAS_PSUTIL:
             return
@@ -1645,10 +1808,18 @@ class NetworkBeaconingMonitor(threading.Thread):
     def _is_internal(self, ip: str) -> bool:
         try:
             ipo = ipaddress.ip_address(ip)
-            return any(ipo in n for n in self.allow_nets)
+            return any(ipo in n for n in self.internal_nets)
         except Exception:
             return False
 
+    def _ip_in_allowlist(self, ip: str) -> bool:
+        try:
+            ipo = ipaddress.ip_address(ip)
+            return any(ipo in n for n in self.cidr_allowlist)
+        except Exception:
+            return False
+
+    # --- sampling -----------------------------------------------------------
     def _sample(self) -> None:
         now = time.time()
         for c in psutil.net_connections(kind="inet"):
@@ -1659,8 +1830,9 @@ class NetworkBeaconingMonitor(threading.Thread):
             key = (c.pid or 0, c.raddr.ip, c.raddr.port)
             dq = self.history.get(key)
             if dq is None:
-                dq = collections.deque(maxlen=64)
+                dq = collections.deque(maxlen=128)
                 self.history[key] = dq
+                self.first_seen[key] = now
             dq.append(now)
         # GC
         cutoff = now - self.window
@@ -1670,18 +1842,88 @@ class NetworkBeaconingMonitor(threading.Thread):
                 dq.popleft()
             if not dq:
                 del self.history[k]
+                self.first_seen.pop(k, None)
         if len(self.history) > self.max_tuples:
-            # drop oldest by last-seen
             ordered = sorted(self.history.items(), key=lambda kv: kv[1][-1] if kv[1] else 0)
             for k, _ in ordered[: len(self.history) - self.max_tuples]:
                 del self.history[k]
+                self.first_seen.pop(k, None)
 
+    # --- proc / scoring helpers --------------------------------------------
+    def _proc_info(self, pid: int) -> "tuple[str, str]":
+        """Returns (process_name, exe_path). ('','') on failure."""
+        if not pid:
+            return ("", "")
+        try:
+            p = psutil.Process(pid)
+            with p.oneshot():
+                return (p.name() or "", p.exe() or "")
+        except Exception:
+            return ("", "")
+
+    def _path_is_suspicious(self, exe: str) -> bool:
+        if not exe:
+            return False
+        low = exe.lower()
+        return any(s in low for s in self.suspicious_paths)
+
+    def _score(self, *, exe: str, ip: str, port: int, cv: float, duration: float,
+               ptr: str, asn: str) -> "tuple[int, dict]":
+        score = 0
+        signals = {}
+
+        # 1. Authenticode signature
+        sig_valid = self.sig_cache.is_valid(exe) if exe else None
+        if sig_valid is False:
+            score += self.w_unsigned
+            signals["unsigned_binary"] = self.w_unsigned
+
+        # 2. Suspicious exec path
+        if self._path_is_suspicious(exe):
+            score += self.w_susp_path
+            signals["suspicious_path"] = self.w_susp_path
+
+        # 3. Unknown ASN / no PTR (only counts if NOT in static cidr_allowlist)
+        if not self._ip_in_allowlist(ip) and not ptr and not asn:
+            score += self.w_unknownasn
+            signals["unknown_asn"] = self.w_unknownasn
+
+        # 4. Non-standard port
+        if port not in self.benign_ports:
+            score += self.w_nonstdport
+            signals["nonstandard_port"] = self.w_nonstdport
+
+        # 5. Extremely rigid jitter
+        if cv < 0.02:
+            score += self.w_lowjitter
+            signals["very_low_jitter"] = self.w_lowjitter
+
+        # 6. Long sustained
+        if duration > 3600:
+            score += self.w_sustained
+            signals["long_sustained"] = self.w_sustained
+
+        return score, signals
+
+    def _severity_for_score(self, score: int) -> str:
+        if score >= self.thr_critical:
+            return "CRITICAL"
+        if score >= self.thr_high:
+            return "HIGH"
+        if score >= self.thr_medium:
+            return "MEDIUM"
+        return "LOW"
+
+    # --- evaluation ---------------------------------------------------------
     def _evaluate(self) -> None:
         now = time.time()
         for key, dq in self.history.items():
             if len(dq) < self.min_samples:
                 continue
             ts = list(dq)
+            duration = ts[-1] - ts[0]
+            if duration < self.min_duration:
+                continue
             intervals = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
             mean = statistics.mean(intervals)
             if mean < 5 or mean > 1800:
@@ -1690,17 +1932,58 @@ class NetworkBeaconingMonitor(threading.Thread):
             cv = sd / mean if mean else 1.0
             if cv >= self.cv_threshold:
                 continue
+
+            # Anti-spam: re-flag the same tuple at most once per hour
             last = self.flagged_at.get(key, 0)
             if now - last < 3600:
                 continue
             self.flagged_at[key] = now
+
             pid, ip, port = key
+            pname, exe = self._proc_info(pid)
+
+            # Allowlists — emit at LOW so quiet console hides them but the
+            # log file / verbose mode still shows everything.
+            if pname.lower() in self.process_allowlist:
+                self.q.put(make_finding(
+                    "LOW", "NetworkBeaconingMonitor",
+                    "periodic outbound connection (allowlisted process — suppressed)",
+                    {"pid": pid, "process": pname, "raddr": f"{ip}:{port}",
+                     "samples": len(ts), "duration_s": round(duration, 1),
+                     "mean_s": round(mean, 2), "cv": round(cv, 4),
+                     "suppressed_by": "process_allowlist"}, self.host))
+                continue
+            if self._ip_in_allowlist(ip):
+                self.q.put(make_finding(
+                    "LOW", "NetworkBeaconingMonitor",
+                    "periodic outbound connection (allowlisted CIDR — suppressed)",
+                    {"pid": pid, "process": pname, "raddr": f"{ip}:{port}",
+                     "samples": len(ts), "duration_s": round(duration, 1),
+                     "mean_s": round(mean, 2), "cv": round(cv, 4),
+                     "suppressed_by": "cidr_allowlist"}, self.host))
+                continue
+
+            # Enrich + score (only at this point — once per hour per tuple)
+            ptr = self.dns_cache.ptr(ip)
+            asn = self.dns_cache.asn(ip)
+            score, signals = self._score(
+                exe=exe, ip=ip, port=port, cv=cv, duration=duration,
+                ptr=ptr, asn=asn,
+            )
+            severity = self._severity_for_score(score)
+
+            detail = {
+                "pid": pid, "process": pname, "exe": exe,
+                "raddr": f"{ip}:{port}", "ptr": ptr or "(none)",
+                "asn": asn or ("(unknown)" if not HAS_IPWHOIS else "(none)"),
+                "samples": len(ts), "duration_s": round(duration, 1),
+                "mean_s": round(mean, 2), "cv": round(cv, 4),
+                "score": score, "signals": signals,
+            }
             self.q.put(make_finding(
-                "HIGH", "NetworkBeaconingMonitor",
+                severity, "NetworkBeaconingMonitor",
                 "periodic outbound connection (possible C2 beacon)",
-                {"pid": pid, "raddr": f"{ip}:{port}",
-                 "samples": len(ts), "mean_seconds": round(mean, 2),
-                 "cv": round(cv, 4)}, self.host))
+                detail, self.host))
 
 
 class EscWatcher(threading.Thread):

@@ -1,0 +1,117 @@
+# ThreatHunter configuration
+# Auto-generated on first run. Edit values and restart.
+
+[general]
+scan_interval_seconds = 5
+max_workers = 8
+host_label = ""              # blank = use socket.gethostname()
+
+[paths]
+scan_paths = ["%APPDATA%", "%TEMP%", "%LOCALAPPDATA%"]
+yara_rules_path = "rules.yar"
+jsonl_log_path  = "threathunter.jsonl"
+
+[virustotal]
+api_key             = ""     # blank disables VT lookups
+max_file_size_mb    = 100
+rate_limit_per_minute = 4
+
+[network]
+suspicious_ports             = [4444, 1337, 6666, 9001, 31337]
+# Tightened defaults — see [beaconing] for fine-grained control.
+beaconing_min_samples        = 20      # was 8 — require more samples before alerting
+beaconing_interval_threshold = 0.05    # was 0.15 — only the most-rigid intervals (real C2) qualify
+beaconing_min_duration_s     = 300     # require ≥5 min of continuous beaconing
+beaconing_window_minutes     = 30
+beaconing_max_tuples         = 5000
+beaconing_ip_allowlist       = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16"]
+
+[beaconing]
+# Suppress beacon alerts entirely for these process names (case-insensitive).
+# Suppressed events are still written to the log file at DEBUG level so you
+# can audit what was hidden — they just don't appear on the console / JSONL.
+process_allowlist = [
+  "svchost.exe", "system", "MsEdge.exe", "msedgewebview2.exe",
+  "chrome.exe", "firefox.exe", "brave.exe", "opera.exe",
+  "OneDrive.exe", "Teams.exe", "Slack.exe", "Discord.exe", "Spotify.exe", "Code.exe",
+  "iCloud.exe", "ApplePushService.exe", "iTunes.exe",
+  "SecurityHealthService.exe", "MsMpEng.exe", "NisSrv.exe", "MpCmdRun.exe",
+  "NVDisplay.Container.exe", "NVIDIA Web Helper.exe",
+  "SearchHost.exe", "RuntimeBroker.exe", "explorer.exe",
+  "Steam.exe", "Dropbox.exe", "GoogleDriveFS.exe",
+]
+
+# Suppress beacon alerts to these CIDR ranges (well-known cloud / vendor nets).
+# Suppressed events still go to the log file at DEBUG level.
+cidr_allowlist = [
+  # Microsoft (subset — full list is huge; covers the most common ranges)
+  "13.64.0.0/11", "20.0.0.0/8", "40.64.0.0/10", "52.96.0.0/12",
+  "104.40.0.0/13", "131.107.0.0/16", "157.55.0.0/16",
+  # Cloudflare
+  "104.16.0.0/12", "172.64.0.0/13", "162.158.0.0/15", "188.114.96.0/20",
+  # Akamai
+  "23.32.0.0/11", "23.192.0.0/11", "104.64.0.0/10",
+  # Apple
+  "17.0.0.0/8",
+  # AWS (subset)
+  "3.0.0.0/8", "18.0.0.0/8", "52.0.0.0/8", "54.0.0.0/8",
+  # Google
+  "8.8.4.0/24", "8.8.8.0/24", "34.0.0.0/8", "35.184.0.0/13", "142.250.0.0/15",
+  "172.217.0.0/16", "216.58.192.0/19",
+]
+
+# Standard "expected" outbound ports — beacons to these ports score lower.
+benign_ports = [80, 443, 53, 123, 25, 110, 143, 465, 587, 993, 995]
+
+# Process exec paths matching ANY of these substrings score higher (suspicious).
+# Case-insensitive; checked against the process exe path.
+suspicious_path_substrings = [
+  "\\appdata\\local\\temp\\", "\\appdata\\roaming\\",
+  "\\windows\\temp\\", "\\programdata\\",
+  "\\users\\public\\", "\\$recycle.bin\\",
+]
+
+# Suspicion scoring weights (0–100 total possible). Tweak to taste.
+[beaconing.score]
+unsigned_binary       = 30   # process binary fails Authenticode verification
+suspicious_path       = 25   # exe lives under appdata/temp/programdata/etc.
+unknown_asn           = 20   # no PTR record AND not in cidr_allowlist
+nonstandard_port      = 15   # raddr port not in benign_ports
+very_low_jitter       = 15   # cv < 0.02 (extremely rigid timing)
+long_sustained        = 10   # observed for > 1 hour with consistent timing
+
+# Severity tiers — alerts below `medium_threshold` are written to the log file
+# at DEBUG level only (suppressed from the console / JSONL).
+[beaconing.severity]
+medium_threshold   = 30
+high_threshold     = 60
+critical_threshold = 80
+
+[detection]
+entropy_threshold       = 7.0
+entropy_sample_bytes    = 4096
+enable_yara             = true
+enable_amsi             = true
+enable_etw              = true
+enable_hidden_processes = true
+enable_keyboard_hooks   = true
+enable_persistence      = true
+enable_drivers          = true
+enable_files            = true
+enable_network          = true
+
+[output]
+console             = true
+jsonl               = true
+syslog_host         = ""     # blank disables
+syslog_port         = 514
+webhook_url         = ""     # blank disables
+dedup_ttl_seconds   = 3600
+critical_repeat_seconds = 300
+
+[etw]
+providers = [
+  "Microsoft-Windows-Kernel-Process",
+  "Microsoft-Windows-DNS-Client",
+]
+fallback_poll_seconds = 30

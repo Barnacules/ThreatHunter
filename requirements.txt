@@ -7,3 +7,6 @@ yara-python>=4.5
 vt-py>=0.18
 tomli>=2.0; python_version < "3.11"
 pywintrace>=0.3.0; sys_platform == "win32"
+# Optional — enables ASN lookups in the beaconing detector. Tool degrades
+# gracefully (reverse-DNS only) if this isn't installed.
+ipwhois>=1.2

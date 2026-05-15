@@ -15,7 +15,9 @@ env/
 threathunter.log*
 threathunter.jsonl*
 
-# Local config overrides (do NOT commit secrets)
+# Local config (contains user's real VT API key — never commit).
+# Ship config.example.toml to GitHub, copy it locally to config.toml.
+config.toml
 config.local.toml
 .env
 
