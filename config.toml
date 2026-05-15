@@ -1,0 +1,54 @@
+# ThreatHunter configuration
+# Auto-generated on first run. Edit values and restart.
+
+[general]
+scan_interval_seconds = 5
+max_workers = 8
+host_label = ""              # blank = use socket.gethostname()
+
+[paths]
+scan_paths = ["%APPDATA%", "%TEMP%", "%LOCALAPPDATA%"]
+yara_rules_path = "rules.yar"
+jsonl_log_path  = "threathunter.jsonl"
+
+[virustotal]
+api_key             = ""     # blank disables VT lookups
+max_file_size_mb    = 100
+rate_limit_per_minute = 4
+
+[network]
+suspicious_ports             = [4444, 1337, 6666, 9001, 31337]
+beaconing_min_samples        = 8
+beaconing_interval_threshold = 0.15
+beaconing_window_minutes     = 30
+beaconing_max_tuples         = 5000
+beaconing_ip_allowlist       = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16"]
+
+[detection]
+entropy_threshold       = 7.0
+entropy_sample_bytes    = 4096
+enable_yara             = true
+enable_amsi             = true
+enable_etw              = true
+enable_hidden_processes = true
+enable_keyboard_hooks   = true
+enable_persistence      = true
+enable_drivers          = true
+enable_files            = true
+enable_network          = true
+
+[output]
+console             = true
+jsonl               = true
+syslog_host         = ""     # blank disables
+syslog_port         = 514
+webhook_url         = ""     # blank disables
+dedup_ttl_seconds   = 3600
+critical_repeat_seconds = 300
+
+[etw]
+providers = [
+  "Microsoft-Windows-Kernel-Process",
+  "Microsoft-Windows-DNS-Client",
+]
+fallback_poll_seconds = 30

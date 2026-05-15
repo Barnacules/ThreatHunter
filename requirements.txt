@@ -1,0 +1,9 @@
+psutil>=5.9
+colorama>=0.4
+requests>=2.31
+WMI>=1.5
+pywin32>=306
+yara-python>=4.5
+vt-py>=0.18
+tomli>=2.0; python_version < "3.11"
+pywintrace>=0.3.0; sys_platform == "win32"

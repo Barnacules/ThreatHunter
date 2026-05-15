@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# ThreatHunter runtime artifacts
+*.log
+*.log.*
+*.jsonl
+threathunter.log*
+threathunter.jsonl*
+
+# Local config overrides (do NOT commit secrets)
+config.local.toml
+.env
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
