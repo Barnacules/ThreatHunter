@@ -99,6 +99,7 @@ enable_persistence      = true
 enable_drivers          = true
 enable_files            = true
 enable_network          = true
+enable_file_monitor     = true
 
 [output]
 console             = true
@@ -115,3 +116,24 @@ providers = [
   "Microsoft-Windows-DNS-Client",
 ]
 fallback_poll_seconds = 30
+
+# ── File creation monitor with obfuscation detection & quarantine ────────────
+[file_monitor]
+# Auto-detect all fixed and removable drives (including USB)
+watch_all_drives = true
+# Additional paths to watch beyond auto-detected drives
+extra_watch_paths = []
+# File extensions to scan for obfuscated content
+scan_extensions = [
+  ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".vbe",
+  ".js", ".jse", ".wsf", ".wsh", ".hta", ".py", ".pyw",
+  ".reg", ".inf", ".sct", ".scr", ".lnk", ".url",
+]
+# Quarantine suspicious files by renaming (prevents execution)
+quarantine_on_detect = true
+# Path to whitelist JSON (relative to script dir or absolute)
+whitelist_path = "whitelist.json"
+# Skip files larger than this (KB)
+max_file_size_kb = 5120
+# How often to check for newly attached drives (seconds)
+drive_poll_interval_seconds = 30
